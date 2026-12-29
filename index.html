@@ -10747,9 +10747,9 @@ function benchDetails(T,world){
    float under=1.-smoothstep(.86,.99,st.x);
    vec2 pencil=vec2(.742*(st.x-.5)-.164,.494*(.5-st.y)-.143);
    vec2 delta=mat2(.8678,.4969,-.4969,.8678)*pencil;
-   float cast=exp(-162.*length(max(abs(delta+vec2(.011,0.))-vec2(.094,.005),0.)));
+   float pencilShadow=exp(-162.*length(max(abs(delta+vec2(.011,0.))-vec2(.094,.005),0.)));
    float fibre=texture2D(map,st).g;
-   outgoingLight*=vec3(.938,.971,.992)*(.969+.07*fibre)*(.953+.047*under-.27*roll)*(1.-.57*cast);
+   outgoingLight*=vec3(.938,.971,.992)*(.969+.07*fibre)*(.953+.047*under-.27*roll)*(1.-.57*pencilShadow);
    outgoingLight+=vec3(.033,.029,.023)*fibre;
  `);
  const rule=original('Rule');
