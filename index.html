@@ -4589,6 +4589,61 @@ function engraving(bike,side){
 }
 // Parked geometry is already batched by finish in the studio. Preserve its
 // millimetre fittings and local axes. Cut the steering head out of those batches.
+// Copy only what Ride will read into the parent document. A reference to even a
+// single child mesh otherwise keeps the loft's scene, canvases and iframe alive.
+function takeRideCopy(T,chosen){
+ const bay=chosen.parent, room=bay.parent, copy=new T.Scene(), maps=new Map();
+ room.updateMatrixWorld(true);
+ function takeMap(src,limit){
+   if(!src?.image?.width||!src.image.height||src.isDataTexture||src.image.data||src.isCompressedTexture||src.isRenderTargetTexture)return null;
+   const key=src.id+'-'+limit;
+   if(maps.has(key))return maps.get(key);
+   const c=document.createElement('canvas'),s=Math.min(1,limit/Math.max(src.image.width,src.image.height));
+   c.width=Math.max(1,Math.round(src.image.width*s));c.height=Math.max(1,Math.round(src.image.height*s));
+   c.getContext('2d').drawImage(src.image,0,0,c.width,c.height);
+   const result={id:src.id,image:c,flipY:src.flipY,wrapS:src.wrapS,wrapT:src.wrapT,
+     repeat:new T.Vector2().copy(src.repeat),offset:new T.Vector2().copy(src.offset)};
+   maps.set(key,result);return result
+ }
+ function add(o,group,inv,full=false){
+   if(!o.isMesh||!o.visible||!o.geometry?.attributes?.position||o.material.isMeshBasicMaterial)return;
+   const m=o.material,geom=new T.BufferGeometry(),src=o.geometry;
+   for(let key of ['position','normal','uv','optic']){
+     const attr=src.attributes[key];
+     if(attr)geom.setAttribute(key,new T.Float32BufferAttribute(attr.array,attr.itemSize,attr.normalized))
+   }
+   if(src.index)geom.setIndex(new T.BufferAttribute(new Uint32Array(src.index.array),1));
+   const material={name:m.name,color:new T.Color().copy(m.color),metalness:m.metalness,roughness:m.roughness,
+      transparent:m.transparent,isMeshStandardMaterial:m.isMeshStandardMaterial,map:(full||/walnut|oak|beam|pine|Workbench|deck|insignia|slab|concrete/i.test(m.name))?takeMap(m.map,full?768:256):null};
+   const mesh=new T.Mesh(geom,material);mesh.name=o.name;mesh.matrixAutoUpdate=false;
+   mesh.matrix.copy(o.matrixWorld);if(inv)mesh.matrix.premultiply(inv);group.add(mesh)
+ }
+ // Keep the same member indices that the outdoor workshop shader uses.
+ const parts=Array.from(room.children,()=>new T.Group());
+ for(const group of parts)copy.add(group);
+ for(const i of [15,4,5,6,1,10,2,3,9,11,12,13,14,16,8]){
+   const part=room.children[i];if(!part?.visible||part===bay)continue;
+   part.traverseVisible(o=>{
+     if(!o.isMesh)return;
+     if(o.parent!==part&&[1,2,6,8,11,15,16].includes(i))return;
+     if((i===6||i===8)&&o.geometry.attributes.position.count>10000)return;
+     if(i===10&&o.material.name==='deck'||i===1&&/window/i.test(o.material.name))return;
+     add(o,parts[i],null)
+   })
+ }
+ const stand=new T.Group();copy.add(stand);
+ let selected;
+ for(const bike of bay.children){
+   if(!bike.isGroup||!/^(Lilly|Olive|Alice)/.test(bike.name))continue;
+   const group=new T.Group();group.name=bike.name;stand.add(group);
+   bike.matrixWorld.decompose(group.position,group.quaternion,group.scale);
+   const inv=new T.Matrix4().copy(bike.matrixWorld).invert();
+   if(bike===chosen)selected=group;
+   bike.traverse(o=>{if(bike===chosen||o.parent===bike)add(o,group,inv,bike===chosen)})
+ }
+ if(!selected)throw Error('Missing selected motorcycle');
+ copy.updateMatrixWorld(true);return selected
+}
 function mountMachine(T,source,bike,env){
  const {gl,mirrors,sun,skyTex,noise}=env;
  const {PI,min,max,sin,cos,abs}=Math,V=(...a)=>new T.Vector3(...a);
@@ -4613,7 +4668,7 @@ function mountMachine(T,source,bike,env){
    const enamel=/enamel|sage finish|insignia/.test(m.name),smoke=m.transparent&&!optic;
    const brushed=!paint&&!optic&&(m.metalness||0)>.39,engineCode=(olive?1:alice?2:0);
    const uniforms={...lamps,base:{value:new T.Color(m.color.getHex()).convertLinearToSRGB()},metal:{value:m.metalness||0},rough:{value:m.roughness||.4},
-     plate:{value:textures.get(paint?.id)||null},uvTiling:{value:paint?.repeat?.clone()||new T.Vector2(1,1)}};
+     plate:{value:textures.get(paint?.id)||null},uvTiling:{value:paint?.repeat?new T.Vector2().copy(paint.repeat):new T.Vector2(1,1)}};
    return new T.ShaderMaterial({uniforms,side:T.DoubleSide,transparent:!!optic||smoke,depthWrite:!smoke&&!optic,
      defines:{BIKE:engineCode,...(brushed?{BRUSHED:1}:{}),...(paint?{TRANSFER:1}:{}),...(enamel?{ENAMEL:1}:{}),...(/Royal Enfield insignia/.test(m.name)?{GOLD_PAINT:1}:{}),...(optic?{OPTIC:1}:{}),...(smoke?{SMOKE:1}:{})},
      vertexShader:`
@@ -7551,6 +7606,9 @@ const sprigs=paper(2048);
 out.bark=pixels(bark);out.fronds=pixels(sprigs);out.seed=wildSeed;}
  return out;
 }
+// Phones have one graphics budget for both scenes. Keep this decision stable through rotation.
+const phoneRide=matchMedia('(pointer: coarse)').matches ||
+ (navigator.maxTouchPoints>0 && (matchMedia('(hover: none)').matches || /iPhone|iPod|iPad/i.test(navigator.userAgent)));
 let futurePlates;
 function beginPlates(){
  if(futurePlates)return futurePlates;
@@ -7582,7 +7640,7 @@ async function buildCountry(T,view,wall,inside,machine,prepared,checkpoint=async
  const rnd=()=>((id=Math.imul(id,1664525)+1013904223>>>0)/4294967296),
  between=(a,b)=>a+(b-a)*rnd(),one=a=>a[floor(a.length*rnd())];
  const scene=new T.Scene(),cam=new T.PerspectiveCamera(65,1,.042,760);
- const gl=new T.WebGLRenderer({canvas:view,antialias:true,alpha:false,powerPreference:"high-performance"});
+ const gl=new T.WebGLRenderer({canvas:view,antialias:!phoneRide,alpha:false,powerPreference:"high-performance"});
  gl.setPixelRatio(1);gl.setClearColor(0xf9dda6);
  const geo=(xyz,opts={},idx=null)=>{let g=new T.BufferGeometry;g.setAttribute("position",new T.Float32BufferAttribute(xyz,3));for(let [k,[a,n]] of Object.entries(opts))g.setAttribute(k,new T.Float32BufferAttribute(a,n));if(idx)g.setIndex(idx);return g};
  const mesh=(g,m,root=scene)=>{let o=new T.Mesh(g,m);root.add(o);return o};
@@ -8080,8 +8138,8 @@ c+=vec3(.042,.041,.043)*(1.-smoothstep(.0,.45,d.y));c-=.018*smoothstep(.76,.952,
 
  await checkpoint('Following the ridge',0.27);
  // The same projected shadows tint the gardens, tarmac and gravel.
- const shade=paper(4096),SCALE=4096/896;
- shade.fillStyle='#fff';shade.fillRect(0,0,4096,4096);
+ const shadowSize=phoneRide?1024:4096,shade=paper(shadowSize),SCALE=shadowSize/896;
+ shade.fillStyle='#fff';shade.fillRect(0,0,shadowSize,shadowSize);
  shade.scale(SCALE,SCALE);shade.translate(448,640);
  function oval(x,z,w,h,alpha,ang=0){shade.save();shade.translate(x,z);shade.rotate(ang);shade.scale(w,h);let g=shade.createRadialGradient(0,0,.03,0,0,1);
  g.addColorStop(0,'rgba(0,0,0,'+alpha+')');g.addColorStop(.6,'rgba(0,0,0,'+alpha*.67+')');g.addColorStop(1,'rgba(0,0,0,0)');shade.fillStyle=g;shade.fillRect(-1,-1,2,2);shade.restore()}
@@ -9080,6 +9138,7 @@ const driveX=s=>-6.6*smooth(0,23,s);band(35.1,.44,[-1,0,1],(s,x)=>V(driveX(s)+x*
  // G stores local light and B separates twigs from the translucent blades.
  U.fronds={value:tex(sprigs)};U.fronds.value.anisotropy=2;U.fronds.value.premultiplyAlpha=true;
  U.bole={value:tex(sheetFrom(paints.bark),true)};U.bole.value.anisotropy=2;
+ if(phoneRide)paints.fronds=paints.asphalt=paints.soil=paints.bark=null;
  // Project fine branching over the larger world-space crown mask. The
  // shadows and their parent crowns share the same sixteen botanical plates.
  {
@@ -9111,6 +9170,7 @@ const driveX=s=>-6.6*smooth(0,23,s);band(35.1,.44,[-1,0,1],(s,x)=>V(driveX(s)+x*
      }
      twig(center.x,center.y,base,87+R()*92,3+R()*5,3)
    }
+   if(phoneRide)ink.canvas.width=0;
    U.canopyLight={value:tex(sheet,true)};U.canopyLight.value.anisotropy=2;
  }
 
@@ -10976,7 +11036,7 @@ const driveX=s=>-6.6*smooth(0,23,s);band(35.1,.44,[-1,0,1],(s,x)=>V(driveX(s)+x*
      }
      o.instanceColor.needsUpdate=true;
    }
-   let rows=Math.ceil(n/10),tile=Math.min(innerWidth<720?128:164,Math.floor(gl.capabilities.maxTextureSize/Math.max(10,rows)));
+   let rows=Math.ceil(n/10),tile=Math.min(phoneRide?96:innerWidth<720?128:164,Math.floor(gl.capabilities.maxTextureSize/Math.max(10,rows)));
    const w=tile*10,h=tile*rows,depth=new T.DepthTexture(w,h,T.UnsignedShortType);
    depth.compareFunction=T.LessEqualCompare;depth.magFilter=depth.minFilter=T.LinearFilter;
    let target=new T.WebGLRenderTarget(w,h,{format:T.RedFormat,minFilter:T.NearestFilter,magFilter:T.NearestFilter,depthTexture:depth,depthBuffer:true,stencilBuffer:false});
@@ -11221,7 +11281,7 @@ const driveX=s=>-6.6*smooth(0,23,s);band(35.1,.44,[-1,0,1],(s,x)=>V(driveX(s)+x*
    function stone(p,a,w,d,h,layer=.94,tilt=.1,side=1,wetBank=false){
      const x=p.x,z=p.z,tx=sin(a),tz=-cos(a),bx=cos(a),bz=sin(a);
      if(nearest(x,z,true)<5.65||trailDistance(x,z)<3.57||(!wetBank&&shore(x,z)<1.94))return;
-     const big=h>1.12,rings=big?9:h>.55?6:4,steps=big?15:h>.55?11:8;
+     const big=h>1.12,rings=phoneRide?(big?5:h>.55?4:3):big?9:h>.55?6:4,steps=phoneRide?(big?9:h>.55?7:5):big?15:h>.55?11:8;
      // Exposed corners lean, split and flatten along different local axes.
      const f=rand(.42,.9),m=rand(.18,.78),phase=rand(.0,.36),lip=rand(.04,.185),hue=rand(.11,.77);
      let anchors=[],rows=[],nuclei=[],projections=[],minY=p.y;
@@ -11490,7 +11550,7 @@ const driveX=s=>-6.6*smooth(0,23,s);band(35.1,.44,[-1,0,1],(s,x)=>V(driveX(s)+x*
        const body=shape.map(([x,z])=>[x*half*(.89+roll()*.167),z*depth*(.88+roll()*.218)]);
        let previous;
        const tilt=(roll()-.5)*.12;
-       for(let [j,width,tone] of [[0,.835,.39],[.234,1,.856],[.8,.949,1],[1,.73,1.166]]){
+       for(let [j,width,tone] of (phoneRide?[[0,.925,.39],[.77,.977,1],[1,.73,1.166]]:[[0,.835,.39],[.234,1,.856],[.8,.949,1],[1,.73,1.166]])){
           let rim=body.map(([x,z])=>V(p.x+width*(x*A+z*B),bottom+j*height+(.19*roll()-.09)*height+grade*x+z*tilt,p.z+width*(z*A-x*B)));
           function face(a,b,c,v,v1,v2){
             const n=V().subVectors(b,a).cross(V().subVectors(c,a)).normalize();
@@ -11967,7 +12027,7 @@ const driveX=s=>-6.6*smooth(0,23,s);band(35.1,.44,[-1,0,1],(s,x)=>V(driveX(s)+x*
    const barn=geo(positions,{paint:[tones,4],plank:[coords,2],farmP:[local,3]},indices);
    // A tiny orthographic bake catches the rafter tails, shutters and standing
    // seams without a second shadow pass at runtime.
-   const size=innerWidth<720?384:640;
+   const size=phoneRide?320:innerWidth<720?384:640;
    const depth=new T.DepthTexture(size,size,T.UnsignedShortType);
    depth.compareFunction=T.LessEqualCompare;depth.magFilter=depth.minFilter=T.LinearFilter;
    const bake=new T.WebGLRenderTarget(size,size,{format:T.RedFormat,depthTexture:depth,stencilBuffer:false,depthBuffer:true});
@@ -13206,7 +13266,7 @@ const driveX=s=>-6.6*smooth(0,23,s);band(35.1,.44,[-1,0,1],(s,x)=>V(driveX(s)+x*
     // Static sunlight reaches through the stock and catches the edges of the planks.
     const batch=geo(pos,{paint:[dye,4],plank:[st,2],form:[facets,3]},indices);
     batch.computeBoundingSphere();
-    const size=innerWidth<720?384:640;
+    const size=phoneRide?320:innerWidth<720?384:640;
     const depth=new T.DepthTexture(size,size,T.UnsignedShortType);
     depth.compareFunction=T.LessEqualCompare;depth.magFilter=depth.minFilter=T.LinearFilter;
     const bake=new T.WebGLRenderTarget(size,size,{format:T.RedFormat,depthTexture:depth,stencilBuffer:false,depthBuffer:true});
@@ -13739,7 +13799,7 @@ const driveX=s=>-6.6*smooth(0,23,s);band(35.1,.44,[-1,0,1],(s,x)=>V(driveX(s)+x*
      for(let b of [-1,1]){
        const f=(a+32)/L,woods=f<.16||f>.317&&f<.56||f>.669&&f<.882;
        const wild=true;
-       for(let s=a;s<stop;s+=between(.34,.72)){
+       for(let s=a;s<stop;s+=(phoneRide?1.95:1)*between(.34,.72)){
          const row=pt(s,(5.01+.144*sin(3.65*s)+.074*sin(11.779*s))*b);
          if(b>0&&abs(row.x+6.6)<5.9&&atGate(row.z)||trailDistance(row.x,row.z)<3.52)continue;
          if(!wild&&entries.some(([x,z])=>(row.x-x)**2+(row.z-z)**2<7.58))continue;
@@ -13758,7 +13818,7 @@ const driveX=s=>-6.6*smooth(0,23,s);band(35.1,.44,[-1,0,1],(s,x)=>V(driveX(s)+x*
            if(!woods&&rnd()<.74)bloom(g,angle+.873,width*1.24,size+.24,sin(s*.05)>.83?4:3,1.12)
          }
        }
-       for(let s=a;s<stop;s+=between(.28,woods?.63:wild?1.61:.81)){
+       for(let s=a;s<stop;s+=(phoneRide?1.95:1)*between(.28,woods?.63:wild?1.61:.81)){
          let d=between(3.51,4.53);
          const group=rnd()<(woods?.61:wild?.195:.42);
          if(!group&&rnd()<.36)d*=rnd();
@@ -13817,7 +13877,7 @@ const driveX=s=>-6.6*smooth(0,23,s);band(35.1,.44,[-1,0,1],(s,x)=>V(driveX(s)+x*
      batch()
    }
    for(let a=0;a<LT;a+=48){
-     for(let s=a;s<min(a+48,LT);s+=between(.19,.48)){
+     for(let s=a;s<min(a+48,LT);s+=(phoneRide?1.95:1)*between(.19,.48)){
        let side=one([-1,1]),p=cutAt(s,side*between(1.97,2.74));
        if(nearest(p.x,p.z,true)<5.7)continue;
        let angle=between(0,TW);
@@ -14002,12 +14062,12 @@ const driveX=s=>-6.6*smooth(0,23,s);band(35.1,.44,[-1,0,1],(s,x)=>V(driveX(s)+x*
      for(let path of [false,true]){
        let limit=path?LT:L;
        for(let base=0;base<limit;base+=84){
-         for(let m=base;m<min(base+84,limit);m+=.798+digit()*1.14){
+         for(let m=base;m<min(base+84,limit);m+=(phoneRide?2.5:1)*(.798+digit()*1.14)){
            let side=digit()<.5?-1:1,patch=.5+.25*sin(1.63*side+m*.173)+.21*sin(m*.037);
            let fern=patch>.35&&digit()<.189;
            let offset=(path?2.057:4.924)+(fern?.476:.01)+digit()*(fern?2.63:.843);
            let dry=clamp(.471+.36*sin(m*.077+side*1.65)+.28*digit());
-           let count=fern?2:2+2*patch;
+           let count=phoneRide?(fern?1:1+patch):fern?2:2+2*patch;
            for(let i=0;i<count;i++){
              let s=m+digit()-.5,t=side*(offset+.54*digit()-.16);
              let a=path?cutAt(s,t):pt(s,t),x=a.x,z=a.z;
@@ -14258,12 +14318,12 @@ const driveX=s=>-6.6*smooth(0,23,s);band(35.1,.44,[-1,0,1],(s,x)=>V(driveX(s)+x*
    }
    for(let side of [-1,1])for(let track of [false,true]){
      const way=track?cutAt:pt;
-     for(let u=track?17:28;u<(track?LT-19:L-27);u+=range(2.88,9.3)){
+     for(let u=track?17:28;u<(track?LT-19:L-27);u+=(phoneRide?1.95:1)*range(2.88,9.3)){
        if(!track&&((side>0&&u>278&&u<422)||(u>817&&u<895)||(u>64&&u<93&&side<0)))continue;
        if(track&&u>99&&u<119)continue;
        const low=track||u>140&&u<258||u>923&&u<1107;
        let stage=R(),kind=stage<(low?.16:.27)?0:stage<.694?1:2;
-       const count=floor(range(3,8)),drift=(track?2.42:kind===0?6.02:4.96)+R()**1.76*(track?2.96:5.3);
+       const count=floor(phoneRide?range(2,5):range(3,8)),drift=(track?2.42:kind===0?6.02:4.96)+R()**1.76*(track?2.96:5.3);
        for(let j=0;j<count;j++){
          let offset=max(track?1.922:kind===0?5.22:4.775,drift+range(-1.32,1.84));
          let p=way(u+range(-2.14,2.14),offset*side);
@@ -14275,7 +14335,7 @@ const driveX=s=>-6.6*smooth(0,23,s);band(35.1,.44,[-1,0,1],(s,x)=>V(driveX(s)+x*
    }
    // Fescue and sumac collect in sunny hollows away from the verge.
    for(let [u,v,start,end,side] of [[453,594,11,32,1],[478,550,9,22,-1],[638,811,11,28,1],[122,172,11,29,-1],[1090,1212,8,19,-1]]){
-     for(let i=u;i<v;i+=range(2.08,4.84)){
+     for(let i=u;i<v;i+=(phoneRide?1.95:1)*range(2.08,4.84)){
        const dist=range(start,end);
        for(let k=0;k<5;k++){
          let p=pt(i+range(-1.56,2.28),side*(dist+range(-2,2)));
@@ -14858,12 +14918,12 @@ const driveX=s=>-6.6*smooth(0,23,s);band(35.1,.44,[-1,0,1],(s,x)=>V(driveX(s)+x*
  marker.position.copy(mb).add(V(0,1.385,-.427));marker.rotation.y=PI;
  // All carriage lights are registered in metres to the inner joinery.
  // Fine painted grain and the short shadows under the applied boards are baked once.
- const doorSkin=paper(2048,1024);
+ const doorSkin=phoneRide?paper(1024,512):paper(2048,1024);
  {
    const c=doorSkin;
    let seed=142;
    const r=()=>((seed=Math.imul(seed,1664525)+1013904223>>>0)/4294967296);
-   c.scale(2048/4.88,-1024/2.44);c.translate(2.44,-2.44);
+   c.scale(c.canvas.width/4.88,-c.canvas.height/2.44);c.translate(2.44,-2.44);
    c.fillStyle='#c5bfb4';c.fillRect(-2.44,0,4.88,2.44);
    function wood(x,y,w,h,tilt=0,dim=0){
      c.save();c.translate(x,y);c.rotate(tilt);
@@ -15138,6 +15198,15 @@ const driveX=s=>-6.6*smooth(0,23,s);band(35.1,.44,[-1,0,1],(s,x)=>V(driveX(s)+x*
 
 
 
+ if(phoneRide){
+   // All crowns and ground shadows have been painted. Retain smaller sampling textures.
+   stencil.canvas.width=0;
+   for(const uniform of [U.fronds,U.trees]){
+     const source=uniform.value.image,small=paper(source.width/2,source.height/2);
+     small.drawImage(source,0,0,small.canvas.width,small.canvas.height);
+     uniform.value.image=small.canvas;uniform.value.needsUpdate=true;source.width=0
+   }
+ }
  await checkpoint('Opening the workshop',0.62);
  // Inside No. 114. Reuse the actual fitted room and the two remaining
  // motorcycles. All coordinates in this scene run south to north.
@@ -15148,7 +15217,8 @@ const driveX=s=>-6.6*smooth(0,23,s);band(35.1,.44,[-1,0,1],(s,x)=>V(driveX(s)+x*
     const convert=new T.Matrix4().makeRotationY(PI);
     const actual=new T.Matrix4(),norm=new T.Matrix3(),point=V(),lightNormal=V();
     const group=new T.Group();group.name='The Hangar Loft · open workshop';
-    const pattern=paper(2048,2048),woodMap=new Map(),shaded=paper(768,1152);
+    const pattern=paper(phoneRide?1024:2048),woodMap=new Map(),shaded=paper(768,1152);
+    if(phoneRide)pattern.scale(.5,.5);
     pattern.fillStyle='#887d6c';pattern.fillRect(0,0,2048,2048);
     shaded.fillStyle='#fff';shaded.fillRect(0,0,768,1152);
     shaded.translate(384,0);shaded.scale(-768/6.9,1152/11.2);
@@ -15386,8 +15456,8 @@ const driveX=s=>-6.6*smooth(0,23,s);band(35.1,.44,[-1,0,1],(s,x)=>V(driveX(s)+x*
     const dirCam=new T.PerspectiveCamera(102,1,.55,20);
     dirCam.position.set(.29,2.37,-3.35);dirCam.lookAt(0,1.25,6.34);dirCam.updateMatrixWorld(true);
     U.cabProjection={value:new T.Matrix4().multiplyMatrices(dirCam.projectionMatrix,dirCam.matrixWorldInverse)};
-    const sunMap=new T.WebGLRenderTarget(1024,1024);
-    sunMap.depthTexture=new T.DepthTexture(1024,1024,T.UnsignedIntType);
+    const sunSize=phoneRide?640:1024,sunMap=new T.WebGLRenderTarget(sunSize,sunSize);
+    sunMap.depthTexture=new T.DepthTexture(sunSize,sunSize,T.UnsignedIntType);
     const bake=new T.Scene();
     const m=new T.MeshBasicMaterial({color:0xffffff,side:T.DoubleSide,colorWrite:false});
     bake.overrideMaterial=m;bake.add(group);gl.setRenderTarget(sunMap);gl.render(bake,dirCam);gl.setRenderTarget(null);
@@ -16145,7 +16215,7 @@ const driveX=s=>-6.6*smooth(0,23,s);band(35.1,.44,[-1,0,1],(s,x)=>V(driveX(s)+x*
    sunCam.position.copy(centreSun).addScaledVector(U.sun.value,32);sunCam.lookAt(centreSun);
    sunCam.updateMatrixWorld(true);
    const sunVP=new T.Matrix4().multiplyMatrices(sunCam.projectionMatrix,sunCam.matrixWorldInverse);
-   const dw=innerWidth<680?768:1152,dh=dw*2/3;
+   const dw=phoneRide?576:innerWidth<680?768:1152,dh=dw*2/3;
    const depth=new T.DepthTexture(dw,dh,T.UnsignedShortType);
    depth.compareFunction=T.LessEqualCompare;
    depth.minFilter=depth.magFilter=T.LinearFilter;
@@ -16515,7 +16585,7 @@ const driveX=s=>-6.6*smooth(0,23,s);band(35.1,.44,[-1,0,1],(s,x)=>V(driveX(s)+x*
      }
    }
 
-   const lakeTarget=new T.WebGLRenderTarget(innerWidth<680?576:1056,innerWidth<680?544:528,{depthBuffer:true,minFilter:T.LinearFilter,magFilter:T.LinearFilter});
+   const lakeTarget=new T.WebGLRenderTarget(phoneRide?432:innerWidth<680?576:1056,phoneRide?384:innerWidth<680?544:528,{depthBuffer:true,minFilter:T.LinearFilter,magFilter:T.LinearFilter});
    const lakeCam=new T.PerspectiveCamera(66,2,.06,720),vp=new T.Matrix4();
    const plane=new T.Plane(V(0,1,0),-WATER);
    const edge=new T.Vector4(),q=new T.Vector4(),bias=new T.Matrix4().set(.5,0,0,.5,0,.5,0,.5,0,0,.5,.5,0,0,0,1);
@@ -18248,7 +18318,7 @@ const driveX=s=>-6.6*smooth(0,23,s);band(35.1,.44,[-1,0,1],(s,x)=>V(driveX(s)+x*
   // read the same depth surface, including the mist between the rider and sun.
   const coppice=(()=>{
     const mobile=Math.min(innerWidth,innerHeight)<625;
-    const width=mobile?1536:2048,height=width/2;
+    const width=phoneRide?1024:mobile?1536:2048,height=width/2;
     const light=U.sun.value,across=V(light.z,0,-light.x).normalize();
     const up=V().crossVectors(light,across).normalize();
     const half=44,px=half*2/width;
@@ -18326,7 +18396,7 @@ const driveX=s=>-6.6*smooth(0,23,s);band(35.1,.44,[-1,0,1],(s,x)=>V(driveX(s)+x*
  }
   // Main-camera light transport. Reconstruct nearby surfaces from the resolved
  // depth buffer. A thin branch against sky should never shade the horizon.
- const negative=(()=>{
+ const negative=phoneRide?null:(()=>{
    const device=gl.getContext();
    const samples=device.getInternalformatParameter(device.RENDERBUFFER,device.RGBA8,device.SAMPLES);
    const count=Array.from(samples||[]).filter(v=>v>=2&&v<=4).sort((a,b)=>a-b)[0];
@@ -18597,7 +18667,7 @@ const driveX=s=>-6.6*smooth(0,23,s);band(35.1,.44,[-1,0,1],(s,x)=>V(driveX(s)+x*
  })();
 
  function resize(w,h,quality=1){
-   let scale=min(devicePixelRatio,1.55,Math.sqrt(1920000/(w*h)))*quality;
+   let scale=min(devicePixelRatio,phoneRide?1.18:1.55,Math.sqrt((phoneRide?530000:1920000)/(w*h)))*quality;
    gl.setSize(Math.round(w*scale),Math.round(h*scale),false);negative?.set(view.width,view.height,quality);cam.aspect=w/h;cam.updateProjectionMatrix()
  }
  // One reduced copy of the garden shadow map for the chrome, hide and gloves.
@@ -18608,6 +18678,7 @@ const driveX=s=>-6.6*smooth(0,23,s);band(35.1,.44,[-1,0,1],(s,x)=>V(driveX(s)+x*
  exposure.imageSmoothingQuality='high';
  exposure.drawImage(shade.canvas,0,0,sampleGrid,sampleGrid);
  const exposureBytes=exposure.getImageData(0,0,sampleGrid,sampleGrid).data;
+ if(phoneRide)exposure.canvas.width=0;
  function daylight(x,z){
    x=(x+448-2.18)*sampleGrid/896-.5;
    z=(z+640+2.89)*sampleGrid/896-.5;
@@ -18636,10 +18707,10 @@ const driveX=s=>-6.6*smooth(0,23,s);band(35.1,.44,[-1,0,1],(s,x)=>V(driveX(s)+x*
  
   // The dormer catches the crowns across the drive. Cache the exterior once,
   // then use each viewing ray and the waviness of the individual pane.
-  const driveTrees=new T.WebGLRenderTarget(896,672,{generateMipmaps:true,minFilter:T.LinearMipmapLinearFilter});
+  const driveTrees=new T.WebGLRenderTarget(phoneRide?512:896,phoneRide?384:672,{generateMipmaps:true,minFilter:T.LinearMipmapLinearFilter});
   U.driveView={value:U.panorama.value};
   U.driveLens={value:new T.Matrix4()};
-     const orchard=new T.WebGLRenderTarget(1080,720,{generateMipmaps:true,minFilter:T.LinearMipmapLinearFilter});
+     const orchard=new T.WebGLRenderTarget(phoneRide?576:1080,phoneRide?384:720,{generateMipmaps:true,minFilter:T.LinearMipmapLinearFilter});
    U.eastView={value:U.panorama.value};
    U.eastLens={value:new T.Matrix4()};
    function orchardGlass(){
@@ -18785,7 +18856,7 @@ const driveX=s=>-6.6*smooth(0,23,s);band(35.1,.44,[-1,0,1],(s,x)=>V(driveX(s)+x*
    travelling.hidden=false;travelling.offsetWidth;
    travelling.classList.add('on');
    stage('Preparing the workshop',.09);
-   beginPlates();
+   if(!phoneRide)beginPlates();
    // Capture the gesture even if the selected motorcycle is still being built.
    try{
      if(!ctx)ctx=new (window.AudioContext||window.webkitAudioContext)({latencyHint:'interactive'});
@@ -18901,11 +18972,24 @@ const driveX=s=>-6.6*smooth(0,23,s);band(35.1,.44,[-1,0,1],(s,x)=>V(driveX(s)+x*
    $('park').querySelector('.kicker').textContent=spec.name+'   /   The October ride';
    $('rear').src=reverseViews[bike];
    mode='mount';startPose();bootAudio();
-   stage("Preparing the road",.17);const future=Promise.all([beginPlates(),$('wall').decode(),$('rear').decode(),$('goldenSky').decode()]);
+   stage("Preparing the road",.17);const future=Promise.all([phoneRide?null:beginPlates(),$('wall').decode(),$('rear').decode(),$('goldenSky').decode()]);
    future.catch(()=>{});
    setTimeout(async()=>{
      try{
-       let [prepared]=await future; await stageFrame("Crossing the valley",.22);
+       let [prepared]=await future;
+       if(phoneRide){
+         // The loft camera supplies the last approach to the saddle. Let it finish before retiring the GPU context.
+         // Keep the selected object and its parents until both the workshop and cockpit have been copied.
+         while(!mounted && mode==='mount') await new Promise(requestAnimationFrame);
+         if(mode!=='mount')return;
+         travelling.classList.add("still");
+         release();
+         selectedMachine=takeRideCopy(THREE,selectedMachine);
+         await stageFrame("Preparing the road",.19);
+         prepared=await beginPlates();
+         futurePlates=null;
+       }
+       await stageFrame("Crossing the valley",.22);
        env=await buildCountry(THREE,$('world'),$('wall'),$('rear'),selectedMachine,prepared,stageFrame);
        join=R-K;leave=env.L-K-R;begin=join-D;end=leave+D-.99;s.u=begin;
        cockpit=mountMachine(THREE,selectedMachine,bike,env);selectedMachine=null;resize();
@@ -19442,7 +19526,7 @@ const driveX=s=>-6.6*smooth(0,23,s);band(35.1,.44,[-1,0,1],(s,x)=>V(driveX(s)+x*
    paint();raf=requestAnimationFrame(loop)
  }
  
- beginPlates();
+ if(!phoneRide)beginPlates();
  showStudio()
 })();
 
